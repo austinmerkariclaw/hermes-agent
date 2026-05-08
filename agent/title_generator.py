@@ -5,10 +5,12 @@ adds latency to the user-facing reply.
 """
 
 import logging
+import re
 import threading
 from typing import Callable, Optional
 
 from agent.auxiliary_client import call_llm
+from hermes_state import SessionDB
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +26,79 @@ _TITLE_PROMPT = (
     "following exchange. The title should capture the main topic or intent. "
     "Return ONLY the title text, nothing else. No quotes, no punctuation at the end, no prefixes."
 )
+
+_STOPWORDS = {
+    "a", "an", "and", "are", "at", "be", "by", "for", "from", "help", "how", "i", "if",
+    "in", "into", "is", "it", "me", "my", "of", "on", "or", "our", "please", "that", "the",
+    "this", "to", "we", "with", "you", "your",
+}
+
+
+def _clean_generated_title(title: str) -> Optional[str]:
+    """Normalize model- or heuristic-generated title text."""
+    title = (title or "").strip()
+    if not title:
+        return None
+    title = title.strip('"\'')
+    if title.lower().startswith("title:"):
+        title = title[6:].strip()
+    title = title.rstrip(" .,!?:;—-–")
+    if len(title) > 80:
+        title = title[:77].rstrip() + "..."
+    return SessionDB.sanitize_title(title)
+
+
+def _heuristic_title(user_message: str, assistant_response: str = "") -> Optional[str]:
+    """Derive a readable fallback title without an LLM call.
+
+    This keeps sessions titleable when the auxiliary provider is temporarily
+    unavailable (for example a transient Codex connection error).
+    """
+    text = (user_message or "").strip()
+    if not text:
+        text = (assistant_response or "").strip()
+    if not text:
+        return None
+
+    text = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
+    text = re.sub(r"https?://\S+", " ", text)
+    text = re.sub(r"[^\w\s/&+-]", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if not text:
+        return None
+
+    words = text.split()
+    filtered = [w for w in words if w.lower() not in _STOPWORDS]
+    chosen = filtered[:6] or words[:6]
+    if not chosen:
+        return None
+
+    pretty = []
+    for word in chosen:
+        if re.search(r"[A-Z]", word[1:]) or word.isupper() or any(ch.isdigit() for ch in word):
+            pretty.append(word)
+        else:
+            pretty.append(word.capitalize())
+
+    return _clean_generated_title(" ".join(pretty))
+
+
+def _looks_like_connection_error(exc: BaseException) -> bool:
+    """Best-effort detection for transient connectivity failures."""
+    if exc is None:
+        return False
+    name = exc.__class__.__name__.lower()
+    text = str(exc).lower()
+    return (
+        "connection" in name
+        or "timeout" in name
+        or "connection error" in text
+        or "timed out" in text
+        or "temporarily unavailable" in text
+        or "dns" in text
+        or "refused" in text
+        or "reset by peer" in text
+    )
 
 
 def generate_title(
@@ -62,16 +137,13 @@ def generate_title(
             timeout=timeout,
             main_runtime=main_runtime,
         )
-        title = (response.choices[0].message.content or "").strip()
-        # Clean up: remove quotes, trailing punctuation, prefixes like "Title: "
-        title = title.strip('"\'')
-        if title.lower().startswith("title:"):
-            title = title[6:].strip()
-        # Enforce reasonable length
-        if len(title) > 80:
-            title = title[:77] + "..."
-        return title if title else None
+        return _clean_generated_title(response.choices[0].message.content or "")
     except Exception as e:
+        fallback_title = _heuristic_title(user_message, assistant_response) if _looks_like_connection_error(e) else None
+        if fallback_title:
+            logger.warning("Title generation failed; using heuristic fallback: %s", e)
+            logger.debug("Title generation traceback", exc_info=True)
+            return fallback_title
         # Log at WARNING so this shows up in agent.log without debug mode.
         # Full detail at debug level for operators who need the stack.
         logger.warning("Title generation failed: %s", e)
