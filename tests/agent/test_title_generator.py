@@ -90,10 +90,27 @@ class TestGenerateTitle:
             # Should return None without re-raising the callback error
             assert generate_title("q", "a", failure_callback=_bad_cb) is None
 
-    def test_no_callback_matches_legacy_behavior(self):
-        """Omitting failure_callback preserves the silent-None return."""
+    def test_no_callback_matches_legacy_behavior_when_no_fallback_exists(self):
+        """Omitting failure_callback still returns None when heuristic fallback cannot help."""
         with patch("agent.title_generator.call_llm", side_effect=RuntimeError("nope")):
-            assert generate_title("q", "a") is None
+            assert generate_title("", "") is None
+
+    def test_uses_heuristic_fallback_on_exception_without_warning_callback(self):
+        """Connection errors should still yield a readable title via local fallback."""
+        captured = []
+
+        def _cb(task, exc):
+            captured.append((task, exc))
+
+        with patch("agent.title_generator.call_llm", side_effect=RuntimeError("Connection error.")):
+            title = generate_title(
+                "address that and fix our github repo then reprint the plan summary message",
+                "Understood.",
+                failure_callback=_cb,
+            )
+
+        assert title == "Address Fix Github Repo Then Reprint"
+        assert captured == []
 
     def test_truncates_long_messages(self):
         """Long user/assistant messages should be truncated in the LLM request."""
